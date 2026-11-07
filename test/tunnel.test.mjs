@@ -1,5 +1,5 @@
 // dowss 隧道数据路径的回归测试：node test/tunnel.test.mjs
-// 覆盖：响应头提前发、上行合包、下行 BYOB 大小包分流、首字节超时切代理后的重放、下行世代隔离、
+// 覆盖：响应头提前发、上行合包、下行 BYOB 大小包分流、无数据结束切代理后的重放、下行世代隔离、
 //       客户端断开收尾、重试耗尽、上行写失败重连、队列条目上限、early data 校验、下行背压、DoH 回退/缓存、协议头边界、PYIP 端口规则。
 // 注意：这是单进程测试，Worker 与 DO 共用同一个模块实例，且用 Node 的流实现；真机行为以部署后为准。
 import { register } from 'node:module';
@@ -52,7 +52,9 @@ function makeSocket({ closeEndsStream = true, writeError = false, readError = fa
 		opened: Promise.resolve({}),
 		readable,
 		writable,
-		close() { closed = true; if (closeEndsStream) { try { controller.close(); } catch (_) { } } },
+		// Workerd 中挂在 socket 上的 BYOB 读会在底层关闭时抛错；Node 的 byte stream
+		// 在仍有 BYOB 读时 close() 反而不会结算，测试桩用 error() 模拟真实运行时行为。
+		close() { closed = true; if (closeEndsStream) { try { controller.error(new Error('socket closed')); } catch (_) { } } },
 		push(data) { controller.enqueue(data instanceof Uint8Array ? data : new Uint8Array(data)); }
 	};
 }
@@ -182,7 +184,7 @@ let passed = 0;
 	assert.deepEqual([...serverSide.sent[0]], [0, 0], 'T1: 建连后应立刻回响应头');
 	assert.equal(serverSide.sent.length, 1, 'T1: 建连后只应发这一帧响应头');
 	assert.equal(winner.s.content(), 'HELLO', 'T1: 首包载荷应写入胜出连接');
-	// 让远端回一次包，取消首字节超时定时器
+	// 让远端回一次包，确认下行路径正常
 	winner.s.push(new Uint8Array([1]));
 	await tick(20);
 	console.log('T1 建连后立刻回响应头（不等下行数据）；直连 2 路竞速，载荷写入胜出连接');
@@ -248,9 +250,9 @@ let passed = 0;
 	passed++;
 }
 
-// ================= T4 首字节超时切代理：重放 + 世代隔离 =================
+// ================= T4 直连无数据结束切代理：重放 =================
 {
-	const sockets = installStub({ closeEndsStream: false });
+	const sockets = installStub();
 	const { serverSide } = await openTunnel();
 	serverSide.emit('message', { data: buildPacket('HELLO') });
 	await tick(60);
@@ -258,24 +260,19 @@ let passed = 0;
 	serverSide.emit('message', { data: enc.encode('WORLD').buffer });
 	await tick(40);
 
-	// 直连一直不回包 → 3.5s 后应切到 PYIP
-	await tick(3700);
-	assert.equal(sockets.length, 3, 'T4: 首字节超时应触发一次代理重试');
+	// 直连不返回任何数据就结束 → 才切到 PYIP
+	direct.s.close();
+	await tick(100);
+	assert.equal(sockets.length, 3, 'T4: 直连无数据结束应触发一次代理重试');
 	assert.deepEqual(globalThis.__socketStub.calls[2], { hostname: '2001:db8::1', port: 443 }, 'T4: 应连向 PYIP(裸 IPv6 当主机)');
 	const proxy = sockets[2].s;
 	assert.equal(proxy.content(), 'HELLOWORLD', 'T4: 已写入旧连接的数据必须在新连接上重放');
-
-	// 世代隔离：旧连接迟到的数据不能再写进 WS
-	const sentCount = serverSide.sent.length;
-	direct.s.push(enc.encode('LATE'));
-	await tick(60);
-	assert.equal(serverSide.sent.length, sentCount, 'T4: 旧连接迟到的数据不能写进 WS');
 
 	// 当前连接的数据正常回传
 	proxy.push(enc.encode('REPLY'));
 	await tick(60);
 	assert.ok(toText(serverSide.sent.at(-1)).includes('REPLY'), 'T4: 当前连接的数据应正常回传');
-	console.log('T4 超时切代理后重放完整（HELLOWORLD）；旧连接迟到数据被世代隔离；新连接回传正常');
+	console.log('T4 直连无数据结束后切代理，重放完整（HELLOWORLD），新连接回传正常');
 	passed++;
 }
 
@@ -309,7 +306,7 @@ let passed = 0;
 	};
 	const { serverSide } = await openTunnel();
 	serverSide.emit('message', { data: buildPacket('HELLO') });
-	await tick(2600);   // DIAL_TIMEOUT 是 2s，留点余量
+	await tick(1500);   // DIAL_TIMEOUT 是 1s，留点余量
 
 	const proxy = sockets.find((x) => !x.isDirect);
 	assert.ok(proxy, 'T6: 直连拨号超时后必须切到代理兜底');
@@ -331,7 +328,7 @@ let passed = 0;
 	assert.ok(winner, 'T7: 应有一条连接胜出');
 	assert.deepEqual([...serverSide.sent[0]], [0, 0], 'T7: 建连后必须立刻回响应头，不能等客户端先给数据');
 	assert.equal(winner.s.content(), '', 'T7: 没有载荷时不应往目标写数据');
-	winner.s.push(new Uint8Array([1]));   // 取消首字节超时定时器
+	winner.s.push(new Uint8Array([1]));   // 让远端回包，确认连接可用
 	await tick(20);
 	console.log('T7 首包无载荷也要回响应头（否则与等响应头的客户端互相死等）');
 	passed++;
@@ -348,7 +345,7 @@ let passed = 0;
 		'[2001:4860:4828:7700:0:0:0:0]',
 		`T8: IPv6 目标拨号必须带方括号，实际: ${JSON.stringify(globalThis.__socketStub.calls[0])}`
 	);
-	// 关掉连接，别让首字节超时重试链把测试进程额外挂 14 秒
+	// 关掉连接，避免测试留下未关闭的出站 socket
 	serverSide.close();
 	await tick(20);
 	console.log('T8 IPv6 目标拨号地址带方括号（不带时边缘判定为非法地址）');
@@ -370,15 +367,19 @@ let passed = 0;
 	passed++;
 }
 
-// ================= T10 未配置 PYIP：首字节超时后必须关 WS =================
+// ================= T10 无首字节主动超时；连接无数据结束后才关 WS =================
 {
 	const sockets = installStub();
 	const { serverSide } = await openTunnel({ PYIP: '' });
 	serverSide.emit('message', { data: buildPacket('HELLO') });
 	await tick(3700);
 	assert.equal(sockets.length, 2, 'T10: 直连仍应并发拨号 2 路');
-	assert.equal(serverSide.readyState, 3, 'T10: 无 PYIP 可重试时必须关闭 WS，不能让客户端挂死');
-	console.log('T10 无 PYIP 且直连无回包：3.5s 后关闭 WS');
+	assert.equal(serverSide.readyState, 1, 'T10: 连接仍打开且无首包时不应主动超时');
+	const winner = sockets.find((x) => !x.s.isClosed());
+	winner.s.close();
+	await tick(100);
+	assert.equal(serverSide.readyState, 3, 'T10: 直连无数据结束且无 PYIP 时必须关闭 WS');
+	console.log('T10 无首字节主动超时；直连无数据结束后才关闭 WS');
 	passed++;
 }
 
@@ -447,9 +448,14 @@ let passed = 0;
 		'T14: PYIP 写成 host:port 时应使用该端口'
 	);
 	assert.equal(proxy.s.content(), 'HELLO', 'T14: 切代理后要重放已写失败的数据');
+	// 写失败切走后，旧直连迟到的数据不能再写进 WS
+	const sentCount = serverSide.sent.length;
+	sockets.find((x) => !x.isProxy && !x.s.isClosed()).s.push(enc.encode('LATE'));
+	await tick(60);
+	assert.equal(serverSide.sent.length, sentCount, 'T14: 旧连接迟到的数据不能写进 WS');
 	proxy.s.push(new Uint8Array([1]));
 	await tick(20);
-	console.log('T14 上行写失败切 PYIP 并重放；PYIP 的 host:port 生效');
+	console.log('T14 上行写失败切 PYIP 并重放；PYIP 的 host:port 生效；旧连接迟到数据被隔离');
 	passed++;
 }
 
@@ -540,7 +546,7 @@ let passed = 0;
 	}
 }
 
-// ================= T18 最后一次代理重试无回包也要关 WS =================
+// ================= T18 代理无数据结束重试，耗尽后关 WS =================
 {
 	let proxyAttempts = 0;
 	globalThis.__socketStub = {
@@ -553,16 +559,15 @@ let passed = 0;
 				return s;
 			}
 			proxyAttempts++;
-			// 前两次代理连接立刻读失败，第三次黑hole：只有首字节超时能收尾
-			return makeSocket({ readError: proxyAttempts <= 2 });
+			return makeSocket({ readError: true });
 		}
 	};
 	const { serverSide } = await openTunnel();
 	serverSide.emit('message', { data: buildPacket('HELLO') });
-	await tick(3700);
+	await tick(300);
 	assert.equal(proxyAttempts, 3, 'T18: 应打满 3 次代理重试');
-	assert.equal(serverSide.readyState, 3, 'T18: 最后一次代理无回包时必须关 WS');
-	console.log('T18 最后一次代理重试无回包：3.5s 后关闭 WS，不再无限等');
+	assert.equal(serverSide.readyState, 3, 'T18: 代理重试耗尽后必须关 WS');
+	console.log('T18 代理连接无数据结束时立即重试，3 次耗尽后关闭 WS');
 	passed++;
 }
 

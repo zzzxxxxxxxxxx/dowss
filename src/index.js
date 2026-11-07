@@ -18,11 +18,9 @@ const DNS_CACHE_DEFAULT_TTL = 30;
 const DNS_CACHE_MAX_TTL = 300;
 const dnsCache = new Map();
 
-// 首字节超时：直连/代理连接后若在此时间内无数据返回，触发 retry
-const FIRST_BYTE_TIMEOUT = 3500;
-
-// 单次拨号超时：目标丢 SYN 时 connect() 会等系统级超时（几十秒），必须自己兜住才能走代理兜底
-const DIAL_TIMEOUT = 2000;
+// 单次拨号超时：目标丢 SYN 时 connect() 会等系统级超时（几十秒），必须自己兜住才能走代理兜底。
+// 与 edgetunnel 对齐为 1 秒，直连和代理拨号共用。
+const DIAL_TIMEOUT = 1000;
 
 // 协议常量
 const ADDR_TYPE_IPV4 = 1;
@@ -497,43 +495,25 @@ async function pumpDownlink(readable, ws, isAlive, onFirstChunk) {
 	}
 }
 
-/* ---------- 下行中继：首字节超时切代理；世代失效后不再往 WS 写 ---------- */
+/* ---------- 下行中继：无数据结束切代理；世代失效后不再往 WS 写 ---------- */
 async function relayDownlink(remoteSocket, ws, retry, log, isAlive, onFirstChunk) {
 	let hasIncoming = false;
-	let retryTriggered = false;
-	let firstByteTimer = null;
-
-	// 首字节超时：只要本世代仍有效就设；最后一次重试没有 retry 可传时也要能关掉连接
-	firstByteTimer = setTimeout(() => {
-		if (hasIncoming || retryTriggered || !isAlive()) return;
-		retryTriggered = true;
-		log && log(`no data within ${FIRST_BYTE_TIMEOUT}ms, triggering retry`);
-		try { remoteSocket.close(); } catch (_) { }
-		if (retry) retry();
-		else safeCloseWebSocket(ws);
-	}, FIRST_BYTE_TIMEOUT);
 
 	try {
 		await pumpDownlink(remoteSocket.readable, ws, isAlive, () => {
 			if (hasIncoming) return;
 			hasIncoming = true;
-			if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
 			onFirstChunk && onFirstChunk();
 		});
 	} catch (e) {
 		console.error("downlink error:", e);
 	}
 
-	if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
-
 	// 世代已切换 / 客户端已断开：旧连接直接退出，不要触发新的重试
 	if (!isAlive()) return;
 
-	// 统一出口：根据是否有数据决定关闭 WS 还是重试
-	if (retryTriggered) {
-		// timeout 已触发 retry，不做额外处理
-		return;
-	}
+	// 与 edgetunnel 对齐：只在下行连接结束/读取失败且从未收到数据时切代理。
+	// 连接仍然打开但没有首包时不做主动超时，由客户端或远端的关闭动作结束本次连接。
 	if (hasIncoming) {
 		safeCloseWebSocket(ws);
 	} else if (retry) {
@@ -603,8 +583,8 @@ async function handleTCPOutBound(headerInfo, io) {
 		if (guard()) onFirstDownlink();
 	};
 
-	// 代理重试：直连握手失败、直连后首字节超时、上行写失败，都走 ProxyIP，最多 3 次
-	// 同一时间只跑一条重试链：首字节超时和写失败可能同时触发，避免重复拨号
+	// 代理重试：直连握手失败、直连结束/读取失败且无数据、上行写失败，都走 ProxyIP，最多 3 次
+	// 同一时间只跑一条重试链：无数据结束和写失败可能同时触发，避免重复拨号
 	let retryRemaining = 3;
 	let retryTask = null;
 	function retry() {
@@ -933,7 +913,7 @@ export class WsDo extends DurableObject {
 		const teardownClient = () => {
 			if (clientClosed) return;
 			clientClosed = true;
-			// 世代自增让旧下行泵/旧首字节定时器立刻失效，再关掉出站连接并释放写入器
+			// 世代自增让旧下行泵立刻失效，再关掉出站连接并释放写入器
 			downlinkGen++;
 			releaseWriter();
 			const socket = remoteSocketWrapper.value;
@@ -1066,8 +1046,7 @@ export class WsDo extends DurableObject {
 		//    的 start() 里就进管道的，那次写入可能早于 DO 的 101 送达客户端，帧在真实边缘有概率被丢掉
 		//    （客户端就会把第一个载荷字节当成版本号读）。
 		// 2) 也不能等首条下行数据再发。VLESS 客户端（sing-box）会在建连流程里同步等响应头，拿到才把
-		//    业务数据发出来；而首包没有载荷（没 sniff 到数据）时，两边就互等，3.5 秒后首字节超时切
-		//    PYIP，浏览器侧看到的是 TLS 握手中途失败。
+		//    业务数据发出来；连接已经建立但首包没有载荷时，等待下行会让两边互等。
 		// 所以：目标连接建立后立刻发 —— 一次拨号至少一个 RTT，那时 101 必然已送达；且不依赖客户端先给数据。
 		let responseHeader = null;
 		let responseHeaderSent = false;

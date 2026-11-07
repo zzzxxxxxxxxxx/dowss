@@ -127,6 +127,6 @@ curl -sS --socks5-hostname 127.0.0.1:10808 -o /tmp/p.bin http://127.0.0.1:18000/
 curl -sS -X POST --socks5-hostname 127.0.0.1:10808 --data-binary @<任意文件> http://127.0.0.1:18000/echo
 ```
 
-想验重试链（直连不回包 → 切 PYIP → 重放）就再起 `python3 test/e2e/silent.py`，
-访问 `http://127.0.0.1:18001/`，worker 日志里应出现 `no data within 3500ms, triggering retry` 与 `retry N/3 via proxy ...`，
+想验重试链（直连无数据结束 → 切 PYIP → 重放）就再起 `python3 test/e2e/silent.py`，
+访问 `http://127.0.0.1:18001/`，worker 日志里应出现 `no data from remote, retrying via proxy` 与 `retry N/3 via proxy ...`，
 且全程没有 ERROR。
